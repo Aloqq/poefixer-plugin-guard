@@ -39,29 +39,39 @@ int main(int argc, char** argv) {
         std::cout << "  ! " << w << "\n";
     }
 
-    // Demonstrate Apple-style SDK permission diffing on first run vs. update
+    // Demonstrate Apple-style per-site GET/POST permission diffing on first run vs. update
     poefixer::security::PermissionStore permStore;
     const uint64_t v1Perms = poefixer::security::PERM_GAME_SNAPSHOT
                            | poefixer::security::PERM_ENTITIES
                            | poefixer::security::PERM_UI_AND_OVERLAY
                            | poefixer::security::PERM_HTTP_GET;
-    auto diff1 = permStore.CheckRequest(pluginId, result.sha256, v1Perms, { "poe.ninja" });
+    std::map<std::string, poefixer::security::DomainRule> v1Domains = {
+        { "poe.ninja", { true, false } }
+    };
+    auto diff1 = permStore.CheckRequest(pluginId, result.sha256, v1Perms, v1Domains);
     std::cout << "\n=== SDK Permission Prompt (First Load) ===\n";
     std::cout << "Needs user prompt: " << (diff1.needsPrompt ? "YES" : "NO") << "\n";
     for (const auto& desc : poefixer::security::DescribePermissions(diff1.newlyRequestedMask)) {
         std::cout << "  + " << desc << "\n";
     }
 
-    // User approves v1 permissions; simulate an update suddenly requesting HTTP POST
-    permStore.SaveGrant(pluginId, result.sha256, v1Perms, { "poe.ninja" });
-    auto diff2 = permStore.CheckRequest(pluginId, "0000_new_release_hash", v1Perms | poefixer::security::PERM_HTTP_POST, { "poe.ninja", "unknown-host.example" });
+    // User approves v1 permissions; simulate an update suddenly requesting HTTP POST on a new site
+    permStore.SaveGrant(pluginId, result.sha256, v1Perms, v1Domains);
+    std::map<std::string, poefixer::security::DomainRule> v2Domains = {
+        { "poe.ninja", { true, false } },
+        { "unknown-host.example", { true, true } }
+    };
+    auto diff2 = permStore.CheckRequest(pluginId, "0000_new_release_hash", v1Perms | poefixer::security::PERM_HTTP_POST, v2Domains);
     std::cout << "\n=== SDK Permission Prompt (Simulated Update Adding HTTP POST) ===\n";
     std::cout << "Needs user prompt: " << (diff2.needsPrompt ? "YES" : "NO") << "\n";
     for (const auto& desc : poefixer::security::DescribePermissions(diff2.newlyRequestedMask)) {
         std::cout << "  + NEW: " << desc << "\n";
     }
-    for (const auto& dom : diff2.newlyRequestedDomains) {
-        std::cout << "  + NEW domain: " << dom << "\n";
+    for (const auto& dom : diff2.newlyRequestedGetDomains) {
+        std::cout << "  + NEW GET site:  " << dom << "\n";
+    }
+    for (const auto& dom : diff2.newlyRequestedPostDomains) {
+        std::cout << "  + NEW POST site: " << dom << "\n";
     }
     return 0;
 }

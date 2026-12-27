@@ -42,13 +42,16 @@ struct FindingExplanation {
     std::string riskNote;
 };
 
+struct DomainAccess {
+    bool allowGet = false;
+    bool allowPost = false;
+};
+
 struct PluginPolicy {
     std::string approvedSha256;
-    bool allowHttpGet = true;
-    bool allowHttpPost = false;
     bool allowProcessExec = false;
     bool allowHighRiskRun = false;
-    std::map<std::string, bool> allowedDomains;
+    std::map<std::string, DomainAccess> domainRules;
 };
 
 struct ScannedPlugin {
@@ -157,13 +160,7 @@ std::vector<std::string> EvaluatePolicyViolations(const ScannedPlugin& sp, const
     std::vector<std::string> v;
     const auto& caps = sp.eval.capabilities;
 
-    const bool hasNet = caps.count("network_http") || caps.count("network_sockets");
-    if (hasNet && !pol.allowHttpGet) {
-        v.push_back("Network (HTTP GET) is disabled");
-    }
-    if (caps.count("http_post_upload") && !pol.allowHttpPost) {
-        v.push_back("HTTP POST / Upload is not allowed yet");
-    }
+    const bool hasPost = caps.count("http_post_upload") > 0;
     if (caps.count("process_exec") && !pol.allowProcessExec) {
         v.push_back("Shell / Link launch (ShellExecute) is not allowed yet");
     }
@@ -172,11 +169,18 @@ std::vector<std::string> EvaluatePolicyViolations(const ScannedPlugin& sp, const
             v.push_back("Critical risk requires explicit SHA-256 approval");
         }
     }
+    bool anyPostAllowed = false;
     for (const auto& dom : sp.eval.domains) {
-        auto it = pol.allowedDomains.find(dom);
-        if (it == pol.allowedDomains.end() || !it->second) {
-            v.push_back("Domain awaiting approval: " + dom);
+        auto it = pol.domainRules.find(dom);
+        const bool getOk  = (it != pol.domainRules.end()) && it->second.allowGet;
+        const bool postOk = (it != pol.domainRules.end()) && it->second.allowPost;
+        if (!getOk) {
+            v.push_back("Site GET awaiting approval: " + dom);
         }
+        if (postOk) anyPostAllowed = true;
+    }
+    if (hasPost && !sp.eval.domains.empty() && !anyPostAllowed) {
+        v.push_back("Plugin uses HTTP POST — allow POST for at least one site above (or review)");
     }
     return v;
 }
@@ -311,43 +315,59 @@ public:
                     }
                 }
 
-                // 2. Detected external domains allowlist
-                if (!item.eval.domains.empty()) {
-                    ImGui::Spacing();
-                    ImGui::Text("  External sites found in DLL (allowlist):");
-                    for (const auto& dom : item.eval.domains) {
-                        bool& allowed = pol.allowedDomains[dom];
-                        ImGui::Indent(16.0f);
-                        std::string lbl = "Allow site: " + dom;
-                        if (ImGui::Checkbox(lbl.c_str(), &allowed)) {
-                            pol.approvedSha256 = item.eval.sha256;
-                            dirty = true;
-                        }
-                        ImGui::Unindent(16.0f);
-                    }
-                }
-
-                // 3. Per-capability permissions
-                const bool hasNet = item.eval.capabilities.count("network_http") || item.eval.capabilities.count("network_sockets");
                 const bool hasPost = item.eval.capabilities.count("http_post_upload") > 0;
                 const bool hasExec = item.eval.capabilities.count("process_exec") > 0;
 
-                if (hasNet || hasPost || hasExec || item.uiSeverity == UiSeverity::Critical) {
+                // 2. Per-site granular GET / POST table
+                if (!item.eval.domains.empty()) {
                     ImGui::Spacing();
-                    ImGui::Text("  Access permissions (bound to current SHA-256):");
+                    ImGui::Text("  External sites found in DLL (per-site GET / POST rules):");
                     ImGui::Indent(16.0f);
-                    if (hasNet) {
-                        if (ImGui::Checkbox("Allow HTTP GET (read-only web data)", &pol.allowHttpGet)) {
-                            pol.approvedSha256 = item.eval.sha256;
-                            dirty = true;
+                    const int cols = hasPost ? 3 : 2;
+                    if (ImGui::BeginTable("##domains_tbl", cols,
+                        ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingFixedFit)) {
+                        ImGui::TableSetupColumn("Site / Domain", ImGuiTableColumnFlags_WidthFixed, 220.0f);
+                        ImGui::TableSetupColumn("GET (Read)", ImGuiTableColumnFlags_WidthFixed, 95.0f);
+                        if (hasPost) {
+                            ImGui::TableSetupColumn("POST (Send)", ImGuiTableColumnFlags_WidthFixed, 105.0f);
                         }
-                    }
-                    if (hasPost) {
-                        if (ImGui::Checkbox("Allow HTTP POST / PUT (send API queries / export data)", &pol.allowHttpPost)) {
-                            pol.approvedSha256 = item.eval.sha256;
-                            dirty = true;
+                        ImGui::TableHeadersRow();
+
+                        int rowIdx = 0;
+                        for (const auto& dom : item.eval.domains) {
+                            auto& rule = pol.domainRules[dom];
+                            ImGui::TableNextRow();
+                            ImGui::PushID(rowIdx++);
+
+                            ImGui::TableSetColumnIndex(0);
+                            ImGui::TextUnformatted(dom.c_str());
+
+                            ImGui::TableSetColumnIndex(1);
+                            if (ImGui::Checkbox("##get", &rule.allowGet)) {
+                                pol.approvedSha256 = item.eval.sha256;
+                                dirty = true;
+                            }
+
+                            if (hasPost) {
+                                ImGui::TableSetColumnIndex(2);
+                                if (ImGui::Checkbox("##post", &rule.allowPost)) {
+                                    pol.approvedSha256 = item.eval.sha256;
+                                    dirty = true;
+                                }
+                            }
+
+                            ImGui::PopID();
                         }
+                        ImGui::EndTable();
                     }
+                    ImGui::Unindent(16.0f);
+                }
+
+                // 3. System-level permissions (bound to current SHA-256)
+                if (hasExec || item.uiSeverity == UiSeverity::Review || item.uiSeverity == UiSeverity::Critical) {
+                    ImGui::Spacing();
+                    ImGui::Text("  System permissions (bound to current SHA-256):");
+                    ImGui::Indent(16.0f);
                     if (hasExec) {
                         if (ImGui::Checkbox("Allow Shell / Link Launch (open browser links or files)", &pol.allowProcessExec)) {
                             pol.approvedSha256 = item.eval.sha256;
@@ -356,13 +376,16 @@ public:
                     }
                     if (item.uiSeverity == UiSeverity::Review || item.uiSeverity == UiSeverity::Critical) {
                         bool allApproved = !pendingApproval && (pol.approvedSha256 == item.eval.sha256);
-                        if (ImGui::Checkbox("Approve all permissions for this exact version (SHA-256)", &allApproved)) {
+                        if (ImGui::Checkbox("Approve GET for all sites + Shell for this exact version (SHA-256)", &allApproved)) {
                             pol.allowHighRiskRun = allApproved;
                             pol.approvedSha256 = allApproved ? item.eval.sha256 : "";
-                            pol.allowHttpGet = allApproved;
-                            pol.allowHttpPost = allApproved;
                             pol.allowProcessExec = allApproved;
-                            for (const auto& d : item.eval.domains) pol.allowedDomains[d] = allApproved;
+                            for (const auto& d : item.eval.domains) {
+                                pol.domainRules[d].allowGet = allApproved;
+                                // Note: POST stays explicit per-site, except enabling pobb.in if present
+                                if (!allApproved) pol.domainRules[d].allowPost = false;
+                                else if (hasPost && (d == "pobb.in" || d == "pastebin.com")) pol.domainRules[d].allowPost = true;
+                            }
                             dirty = true;
                         }
                     }
@@ -399,19 +422,20 @@ private:
         if (it == m_policies.end()) {
             PluginPolicy pol;
             pol.approvedSha256 = sp.eval.sha256;
-            pol.allowHttpGet = true;
-            pol.allowHttpPost = false;
             pol.allowProcessExec = false;
             pol.allowHighRiskRun = false;
             for (const auto& d : sp.eval.domains) {
-                pol.allowedDomains[d] = (d == "poe.ninja" || d == "poe2scout.com");
+                DomainAccess da;
+                da.allowGet = (d == "poe.ninja" || d == "poe2scout.com");
+                da.allowPost = false; // POST is always opt-in per specific site
+                pol.domainRules[d] = da;
             }
             it = m_policies.emplace(sp.name, std::move(pol)).first;
         } else {
             auto& pol = it->second;
             for (const auto& d : sp.eval.domains) {
-                if (pol.allowedDomains.find(d) == pol.allowedDomains.end()) {
-                    pol.allowedDomains[d] = false;
+                if (pol.domainRules.find(d) == pol.domainRules.end()) {
+                    pol.domainRules[d] = DomainAccess{ false, false };
                 }
             }
         }
@@ -442,12 +466,12 @@ private:
             const std::string v = line.substr(eq + 1);
             auto& pol = m_policies[current];
             if (k == "sha256") pol.approvedSha256 = v;
-            else if (k == "allow_http_get") pol.allowHttpGet = (v == "1");
-            else if (k == "allow_http_post") pol.allowHttpPost = (v == "1");
             else if (k == "allow_process_exec") pol.allowProcessExec = (v == "1");
             else if (k == "allow_high_risk") pol.allowHighRiskRun = (v == "1");
-            else if (k.rfind("domain:", 0) == 0) {
-                pol.allowedDomains[k.substr(7)] = (v == "1");
+            else if (k.rfind("domain_get:", 0) == 0) {
+                pol.domainRules[k.substr(11)].allowGet = (v == "1");
+            } else if (k.rfind("domain_post:", 0) == 0) {
+                pol.domainRules[k.substr(12)].allowPost = (v == "1");
             }
         }
     }
@@ -461,12 +485,11 @@ private:
         for (const auto& [name, pol] : m_policies) {
             out << "[" << name << "]\n";
             out << "sha256=" << pol.approvedSha256 << "\n";
-            out << "allow_http_get=" << (pol.allowHttpGet ? "1" : "0") << "\n";
-            out << "allow_http_post=" << (pol.allowHttpPost ? "1" : "0") << "\n";
             out << "allow_process_exec=" << (pol.allowProcessExec ? "1" : "0") << "\n";
             out << "allow_high_risk=" << (pol.allowHighRiskRun ? "1" : "0") << "\n";
-            for (const auto& [dom, allowed] : pol.allowedDomains) {
-                out << "domain:" << dom << "=" << (allowed ? "1" : "0") << "\n";
+            for (const auto& [dom, rule] : pol.domainRules) {
+                out << "domain_get:" << dom << "=" << (rule.allowGet ? "1" : "0") << "\n";
+                out << "domain_post:" << dom << "=" << (rule.allowPost ? "1" : "0") << "\n";
             }
             out << "\n";
         }
@@ -528,6 +551,6 @@ extern "C" PLUGIN_API void DestroyPlugin(PluginSDK::Plugin* p) {
 POEFIXER_PLUGIN_INFO(
     "PluginGuard",
     "Plugin Guard",
-    "1.2.0",
+    "1.3.0",
     "Aloq",
-    "Offline PE32+ security inspector and per-plugin permission policy UI.")
+    "Offline PE32+ security inspector and per-site GET/POST permission policy UI.")

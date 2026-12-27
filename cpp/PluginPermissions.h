@@ -57,16 +57,22 @@ enum PermissionBits : uint64_t {
 //   - Check if URL host is in the user-approved domain allowlist (e.g. "poe.ninja").
 //   - Deny immediately if revoked by the user in Plugin Manager settings.
 
+struct DomainRule {
+    bool allowGet  = true;
+    bool allowPost = false; // POST/PUT denied per-domain by default
+};
+
 struct PermissionGrant {
     std::string sha256;
     uint64_t grantedMask = PERM_NONE;
-    std::vector<std::string> allowedDomains;
+    std::map<std::string, DomainRule> domainRules; // domain -> {allowGet, allowPost}
 };
 
 struct PermissionDiff {
     bool needsPrompt = false;
     uint64_t newlyRequestedMask = PERM_NONE;
-    std::vector<std::string> newlyRequestedDomains;
+    std::vector<std::string> newlyRequestedGetDomains;
+    std::vector<std::string> newlyRequestedPostDomains;
 };
 
 inline std::vector<std::string> DescribePermissions(uint64_t mask) {
@@ -93,36 +99,38 @@ public:
         const std::string& pluginId,
         const std::string& dllSha256,
         uint64_t requestedMask,
-        const std::vector<std::string>& requestedDomains) const
+        const std::map<std::string, DomainRule>& requestedDomains) const
     {
         PermissionDiff diff;
         auto it = m_grants.find(pluginId);
         if (it == m_grants.end()) {
-            diff.needsPrompt = (requestedMask != PERM_NONE);
+            diff.needsPrompt = (requestedMask != PERM_NONE) || !requestedDomains.empty();
             diff.newlyRequestedMask = requestedMask;
-            diff.newlyRequestedDomains = requestedDomains;
+            for (const auto& [d, rule] : requestedDomains) {
+                if (rule.allowGet)  diff.newlyRequestedGetDomains.push_back(d);
+                if (rule.allowPost) diff.newlyRequestedPostDomains.push_back(d);
+            }
             return diff;
         }
 
         const auto& g = it->second;
-        // New permissions requested in an update always trigger a prompt.
         diff.newlyRequestedMask = requestedMask & ~g.grantedMask;
-        for (const auto& d : requestedDomains) {
-            bool known = false;
-            for (const auto& ad : g.allowedDomains) {
-                if (ad == d) { known = true; break; }
-            }
-            if (!known) diff.newlyRequestedDomains.push_back(d);
+        for (const auto& [d, req] : requestedDomains) {
+            auto git = g.domainRules.find(d);
+            const bool hadGet  = (git != g.domainRules.end()) && git->second.allowGet;
+            const bool hadPost = (git != g.domainRules.end()) && git->second.allowPost;
+            if (req.allowGet  && !hadGet)  diff.newlyRequestedGetDomains.push_back(d);
+            if (req.allowPost && !hadPost) diff.newlyRequestedPostDomains.push_back(d);
         }
 
-        // Also re-prompt if binary hash changed AND high-risk permissions are requested.
         const bool hashChangedWithSensitivePerms =
             (g.sha256 != dllSha256) &&
             ((requestedMask & (PERM_HTTP_POST | PERM_RAW_MEMORY | PERM_INVENTORY)) != 0);
 
         diff.needsPrompt =
             (diff.newlyRequestedMask != PERM_NONE) ||
-            !diff.newlyRequestedDomains.empty() ||
+            !diff.newlyRequestedGetDomains.empty() ||
+            !diff.newlyRequestedPostDomains.empty() ||
             hashChangedWithSensitivePerms;
         return diff;
     }
@@ -131,9 +139,9 @@ public:
         const std::string& pluginId,
         const std::string& dllSha256,
         uint64_t grantedMask,
-        const std::vector<std::string>& allowedDomains)
+        const std::map<std::string, DomainRule>& domainRules)
     {
-        m_grants[pluginId] = PermissionGrant{ dllSha256, grantedMask, allowedDomains };
+        m_grants[pluginId] = PermissionGrant{ dllSha256, grantedMask, domainRules };
     }
 
     uint64_t GetGrantedMask(const std::string& pluginId) const {
@@ -141,13 +149,12 @@ public:
         return (it != m_grants.end()) ? it->second.grantedMask : PERM_NONE;
     }
 
-    bool IsDomainAllowed(const std::string& pluginId, const std::string& domain) const {
+    bool IsRequestAllowed(const std::string& pluginId, const std::string& domain, bool isPost) const {
         auto it = m_grants.find(pluginId);
         if (it == m_grants.end()) return false;
-        for (const auto& d : it->second.allowedDomains) {
-            if (d == domain) return true;
-        }
-        return false;
+        auto dit = it->second.domainRules.find(domain);
+        if (dit == it->second.domainRules.end()) return false;
+        return isPost ? dit->second.allowPost : dit->second.allowGet;
     }
 
     // Example template for host-side HostAbi filtering:
