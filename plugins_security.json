@@ -1,12 +1,12 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-27T03:02:42Z",
+  "updated_at": "2026-12-27T12:20:05Z",
   "plugins": {
     "ExpeditionPlanner": {
       "plugin_id": "ExpeditionPlanner",
-      "version": "v1.3.5",
-      "sha256": "838801846b913039a9218f79a64ac4bd6b9b2cba542568bf1f44859a531e961f",
-      "size_bytes": 855040,
+      "version": "v1.3.6",
+      "sha256": "689b218dc30448dacfec72999b5a00ad1148a8400813abe698d951fcf7c476fc",
+      "size_bytes": 856576,
       "arch": "x64",
       "risk_level": "caution",
       "block_by_default": false,
@@ -24,9 +24,9 @@
         "malicious": 0,
         "suspicious": 0,
         "total_engines": 70,
-        "report_url": "https://www.virustotal.com/gui/file/838801846b913039a9218f79a64ac4bd6b9b2cba542568bf1f44859a531e961f"
+        "report_url": "https://www.virustotal.com/gui/file/689b218dc30448dacfec72999b5a00ad1148a8400813abe698d951fcf7c476fc"
       },
-      "scanned_at": "2026-12-27T03:02:42Z"
+      "scanned_at": "2026-12-27T12:20:05Z"
     }
   }
 }
