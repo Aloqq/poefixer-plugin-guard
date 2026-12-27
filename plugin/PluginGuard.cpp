@@ -636,6 +636,24 @@ private:
             }
             return a.name < b.name;
         });
+
+        // Auto-check uncached DLLs on VirusTotal in the background if a local API key is configured.
+        if (!m_vtApiKey.empty() && !m_vtRunning.load()) {
+            bool hasUncached = false;
+            {
+                std::lock_guard<std::mutex> lk(m_vtMutex);
+                for (const auto& sp : m_results) {
+                    auto it = m_vtCache.find(sp.eval.sha256);
+                    if (it == m_vtCache.end() || !it->second.completed) {
+                        hasUncached = true;
+                        break;
+                    }
+                }
+            }
+            if (hasUncached) {
+                StartVtBatchCheck();
+            }
+        }
     }
 
     std::filesystem::path VtCacheFilePath() const {
