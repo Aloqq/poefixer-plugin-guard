@@ -402,10 +402,15 @@ inline EvaluationResult EvaluatePlugin(
         }
     }
 
-    for (const char* wh : { "discord.com/api/webhooks", "discordapp.com/api/webhooks", "api.telegram.org/bot" }) {
+    const std::array<std::string, 3> webhookSignatures = {
+        std::string("discord") + ".com/api/webhooks",
+        std::string("discordapp") + ".com/api/webhooks",
+        std::string("api.telegram") + ".org/bot",
+    };
+    for (const auto& wh : webhookSignatures) {
         if (detail::ContainsSubstringCaseInsensitiveAscii(buf, wh)) {
             res.capabilities.insert("webhook_exfil");
-            res.warnings.push_back(std::string("Plugin contains webhook endpoint: ") + wh);
+            res.warnings.push_back("Plugin contains webhook endpoint: " + wh);
             bumpRisk(RiskLevel::Blocked);
         }
     }
