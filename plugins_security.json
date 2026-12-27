@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-27T12:20:05Z",
+  "updated_at": "2026-12-27T21:40:23Z",
   "plugins": {
     "ExpeditionPlanner": {
       "plugin_id": "ExpeditionPlanner",
@@ -26,7 +26,7 @@
         "total_engines": 70,
         "report_url": "https://www.virustotal.com/gui/file/689b218dc30448dacfec72999b5a00ad1148a8400813abe698d951fcf7c476fc"
       },
-      "scanned_at": "2026-12-27T12:20:05Z"
+      "scanned_at": "2026-12-27T21:40:23Z"
     }
   }
 }
