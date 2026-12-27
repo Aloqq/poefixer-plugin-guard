@@ -1,0 +1,37 @@
+name: Check Community Plugins
+
+on:
+  schedule:
+    # Check for updated community plugin releases every 6 hours
+    - cron: '0 */6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Scan latest plugin releases (PE + VirusTotal)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VIRUSTOTAL_API_KEY: ${{ secrets.VIRUSTOTAL_API_KEY }}
+        run: |
+          python3 scanner/scan_plugins.py \
+            --registry plugins.example.json \
+            --manifest plugins_security.json \
+            --vt-upload
+
+      - name: Commit updated plugins_security.json
+        run: |
+          git config user.name "poefixer-security-bot"
+          git config user.email "bot@users.noreply.github.com"
+          git add plugins_security.json
+          if ! git diff --cached --quiet; then
+            git commit -m "Update plugins_security.json"
+            git push
+          fi

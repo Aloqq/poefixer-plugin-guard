@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "updated_at": "2026-12-27T02:31:44Z",
+  "plugins": {
+    "ExpeditionPlanner": {
+      "plugin_id": "ExpeditionPlanner",
+      "version": "v1.3.5",
+      "sha256": "838801846b913039a9218f79a64ac4bd6b9b2cba542568bf1f44859a531e961f",
+      "size_bytes": 855040,
+      "arch": "x64",
+      "risk_level": "caution",
+      "block_by_default": false,
+      "capabilities": [
+        "network_http"
+      ],
+      "new_capabilities": [],
+      "urls": [],
+      "warnings": [
+        "Uses WinHTTP for external HTTP/HTTPS requests"
+      ],
+      "virustotal": {
+        "checked": false,
+        "report_url": "https://www.virustotal.com/gui/file/838801846b913039a9218f79a64ac4bd6b9b2cba542568bf1f44859a531e961f"
+      },
+      "scanned_at": "2026-12-27T02:31:44Z"
+    }
+  }
+}

@@ -1,0 +1,7 @@
+*.exe
+*.obj
+*.pdb
+*.ilk
+.scan_cache/
+__pycache__/
+*.pyc

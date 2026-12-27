@@ -1,0 +1,8 @@
+{
+  "plugins": [
+    {
+      "id": "ExpeditionPlanner",
+      "github_repo": "Aloqq/ExpeditionPlanner"
+    }
+  ]
+}
