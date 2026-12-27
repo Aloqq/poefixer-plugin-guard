@@ -67,6 +67,12 @@ FUNC_IMPORT_RULES: dict[str, tuple[str, str]] = {
     "regcreatekeyexw": ("registry_write", "Creates Windows Registry keys (RegCreateKeyExW)"),
     # Clipboard
     "getclipboarddata": ("clipboard_access", "Reads system clipboard (GetClipboardData)"),
+    # Mouse / keyboard input automation
+    "sendinput": ("input_automation", "Can simulate mouse clicks and keyboard input (SendInput)"),
+    "mouse_event": ("input_automation", "Can simulate mouse input (mouse_event)"),
+    "keybd_event": ("input_automation", "Can simulate keyboard input (keybd_event)"),
+    "postmessagea": ("input_automation", "Can post synthetic window/input messages (PostMessageA)"),
+    "postmessagew": ("input_automation", "Can post synthetic window/input messages (PostMessageW)"),
     # URL download
     "urldownloadtofilea": ("file_download", "Downloads files directly to disk (URLDownloadToFileA)"),
     "urldownloadtofilew": ("file_download", "Downloads files directly to disk (URLDownloadToFileW)"),
@@ -86,6 +92,7 @@ CAUTION_CAPABILITIES = {
     "network_http",
     "network_sockets",
     "http_post_upload",
+    "input_automation",
     "registry_write",
     "clipboard_access",
 }

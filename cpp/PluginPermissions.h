@@ -33,6 +33,7 @@ enum PermissionBits : uint64_t {
     PERM_RAW_MEMORY       = 1ull << 6,  // MemoryService (direct game process memory reads)
     PERM_HTTP_GET         = 1ull << 7,  // Host HttpServiceAbi GET (read-only, domain-restricted)
     PERM_HTTP_POST        = 1ull << 8,  // Host HttpServiceAbi POST/PUT (outbound data — blocked by default)
+    PERM_INPUT_AUTOMATION = 1ull << 9,  // Synthetic mouse/keyboard input (SendInput — pick up / drop / click items)
 };
 
 // Proposed append-only tail extension for HostAbi (no SDK v6 breaking change):
@@ -85,7 +86,8 @@ inline std::vector<std::string> DescribePermissions(uint64_t mask) {
     if (mask & PERM_PRICES)         out.push_back("Read host price database");
     if (mask & PERM_RAW_MEMORY)     out.push_back("Direct game memory read (MemoryService)");
     if (mask & PERM_HTTP_GET)       out.push_back("Send external HTTP GET requests (read-only)");
-    if (mask & PERM_HTTP_POST)      out.push_back("Send external HTTP POST requests (can upload data!)");
+    if (mask & PERM_HTTP_POST)        out.push_back("Send external HTTP POST requests (can upload data!)");
+    if (mask & PERM_INPUT_AUTOMATION) out.push_back("Simulate mouse clicks & keyboard input (SendInput)");
     return out;
 }
 

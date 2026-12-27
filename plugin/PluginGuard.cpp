@@ -50,6 +50,7 @@ struct DomainAccess {
 struct PluginPolicy {
     std::string approvedSha256;
     bool allowProcessExec = false;
+    bool allowInputAutomation = false;
     bool allowHighRiskRun = false;
     std::map<std::string, DomainAccess> domainRules;
 };
@@ -128,6 +129,15 @@ void BuildExplanations(ScannedPlugin& sp) {
             "Risk: hides real imports and strings from static inspection."
         });
     }
+    if (caps.count("input_automation")) {
+        bump(UiSeverity::Review);
+        sp.findings.push_back({
+            UiSeverity::Review,
+            "Mouse / Keyboard Input Automation (SendInput / PostMessage)",
+            "Normal use: clicking loot on the ground, stash actions, or hotkeys.",
+            "Impact: can move mouse, click/drop/vendor/trade items, or press keys — allow only if you trust the plugin."
+        });
+    }
     if (caps.count("process_exec")) {
         bump(UiSeverity::Review);
         sp.findings.push_back({
@@ -163,6 +173,9 @@ std::vector<std::string> EvaluatePolicyViolations(const ScannedPlugin& sp, const
     const bool hasPost = caps.count("http_post_upload") > 0;
     if (caps.count("process_exec") && !pol.allowProcessExec) {
         v.push_back("Shell / Link launch (ShellExecute) is not allowed yet");
+    }
+    if (caps.count("input_automation") && !pol.allowInputAutomation) {
+        v.push_back("Mouse / Keyboard input automation (SendInput) is not allowed yet");
     }
     if (sp.uiSeverity == UiSeverity::Critical) {
         if (!pol.allowHighRiskRun || pol.approvedSha256 != sp.eval.sha256) {
@@ -317,6 +330,7 @@ public:
 
                 const bool hasPost = item.eval.capabilities.count("http_post_upload") > 0;
                 const bool hasExec = item.eval.capabilities.count("process_exec") > 0;
+                const bool hasInput = item.eval.capabilities.count("input_automation") > 0;
 
                 // 2. Per-site granular GET / POST table
                 if (!item.eval.domains.empty()) {
@@ -364,10 +378,16 @@ public:
                 }
 
                 // 3. System-level permissions (bound to current SHA-256)
-                if (hasExec || item.uiSeverity == UiSeverity::Review || item.uiSeverity == UiSeverity::Critical) {
+                if (hasExec || hasInput || item.uiSeverity == UiSeverity::Review || item.uiSeverity == UiSeverity::Critical) {
                     ImGui::Spacing();
-                    ImGui::Text("  System permissions (bound to current SHA-256):");
+                    ImGui::Text("  System & input permissions (bound to current SHA-256):");
                     ImGui::Indent(16.0f);
+                    if (hasInput) {
+                        if (ImGui::Checkbox("Allow Mouse / Keyboard Automation (SendInput — click/pick/drop items)", &pol.allowInputAutomation)) {
+                            pol.approvedSha256 = item.eval.sha256;
+                            dirty = true;
+                        }
+                    }
                     if (hasExec) {
                         if (ImGui::Checkbox("Allow Shell / Link Launch (open browser links or files)", &pol.allowProcessExec)) {
                             pol.approvedSha256 = item.eval.sha256;
@@ -376,13 +396,13 @@ public:
                     }
                     if (item.uiSeverity == UiSeverity::Review || item.uiSeverity == UiSeverity::Critical) {
                         bool allApproved = !pendingApproval && (pol.approvedSha256 == item.eval.sha256);
-                        if (ImGui::Checkbox("Approve GET for all sites + Shell for this exact version (SHA-256)", &allApproved)) {
+                        if (ImGui::Checkbox("Approve permissions for this exact version (SHA-256)", &allApproved)) {
                             pol.allowHighRiskRun = allApproved;
                             pol.approvedSha256 = allApproved ? item.eval.sha256 : "";
                             pol.allowProcessExec = allApproved;
+                            pol.allowInputAutomation = allApproved;
                             for (const auto& d : item.eval.domains) {
                                 pol.domainRules[d].allowGet = allApproved;
-                                // Note: POST stays explicit per-site, except enabling pobb.in if present
                                 if (!allApproved) pol.domainRules[d].allowPost = false;
                                 else if (hasPost && (d == "pobb.in" || d == "pastebin.com")) pol.domainRules[d].allowPost = true;
                             }
@@ -467,6 +487,7 @@ private:
             auto& pol = m_policies[current];
             if (k == "sha256") pol.approvedSha256 = v;
             else if (k == "allow_process_exec") pol.allowProcessExec = (v == "1");
+            else if (k == "allow_input_automation") pol.allowInputAutomation = (v == "1");
             else if (k == "allow_high_risk") pol.allowHighRiskRun = (v == "1");
             else if (k.rfind("domain_get:", 0) == 0) {
                 pol.domainRules[k.substr(11)].allowGet = (v == "1");
@@ -486,6 +507,7 @@ private:
             out << "[" << name << "]\n";
             out << "sha256=" << pol.approvedSha256 << "\n";
             out << "allow_process_exec=" << (pol.allowProcessExec ? "1" : "0") << "\n";
+            out << "allow_input_automation=" << (pol.allowInputAutomation ? "1" : "0") << "\n";
             out << "allow_high_risk=" << (pol.allowHighRiskRun ? "1" : "0") << "\n";
             for (const auto& [dom, rule] : pol.domainRules) {
                 out << "domain_get:" << dom << "=" << (rule.allowGet ? "1" : "0") << "\n";
@@ -551,6 +573,6 @@ extern "C" PLUGIN_API void DestroyPlugin(PluginSDK::Plugin* p) {
 POEFIXER_PLUGIN_INFO(
     "PluginGuard",
     "Plugin Guard",
-    "1.3.0",
+    "1.4.0",
     "Aloq",
-    "Offline PE32+ security inspector and per-site GET/POST permission policy UI.")
+    "Offline PE32+ security inspector and per-site GET/POST + input permission UI.")

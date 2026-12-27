@@ -493,6 +493,12 @@ inline EvaluationResult EvaluatePlugin(
                                     res.capabilities.insert("memory_injection");
                                     res.warnings.push_back("Plugin imports cross-process memory API (" + fn + ").");
                                     bumpRisk(RiskLevel::HighRisk);
+                                } else if (fn == "sendinput" || fn == "mouse_event" || fn == "keybd_event" ||
+                                           fn == "postmessagea" || fn == "postmessagew" ||
+                                           fn == "sendmessagea" || fn == "sendmessagew") {
+                                    res.capabilities.insert("input_automation");
+                                    res.warnings.push_back("Plugin can simulate mouse clicks / keyboard input (" + fn + ").");
+                                    bumpRisk(RiskLevel::Caution);
                                 }
                             }
                         }
