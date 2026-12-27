@@ -69,6 +69,8 @@ struct EvaluationResult {
     LoadDecision decision = LoadDecision::Allow;
     bool consentAlreadyGranted = false;
     std::set<std::string> capabilities;
+    std::set<std::string> domains;
+    std::vector<std::string> urls;
     std::vector<std::string> warnings;
     std::string vtReportUrl;
 };
@@ -223,6 +225,116 @@ inline bool ContainsSubstringCaseInsensitiveAscii(const std::vector<uint8_t>& bu
         if (ok) return true;
     }
     return false;
+}
+
+inline bool IsHostChar(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '-' || c == '.';
+}
+
+inline bool IsUrlChar(char c) {
+    return (c >= '!' && c <= '~') && c != '"' && c != '\'' && c != '<' && c != '>' && c != '\\' && c != '`';
+}
+
+inline std::string ExtractHostFromUrl(const std::string& url) {
+    const auto scheme = url.find("://");
+    if (scheme == std::string::npos) return {};
+    size_t start = scheme + 3;
+    size_t end = start;
+    while (end < url.size() && IsHostChar(url[end])) ++end;
+    std::string host = ToLowerAscii(url.substr(start, end - start));
+    if (host.find('.') == std::string::npos || host.size() < 4) return {};
+    return host;
+}
+
+inline bool LooksLikeStandaloneDomain(const std::string& s) {
+    if (s.size() < 4 || s.size() > 80) return false;
+    if (s.front() == '.' || s.back() == '.' || s.front() == '-' || s.back() == '-') return false;
+    size_t dots = 0;
+    for (size_t i = 0; i < s.size(); ++i) {
+        const char c = s[i];
+        if (!IsHostChar(c)) return false;
+        if (c == '.') {
+            ++dots;
+            if (i > 0 && s[i - 1] == '.') return false;
+        }
+    }
+    if (dots == 0 || dots > 3) return false;
+    const auto lastDot = s.rfind('.');
+    const std::string tld = ToLowerAscii(s.substr(lastDot + 1));
+    static const char* kTlds[] = {
+        "com", "net", "org", "io", "gg", "ninja", "in", "ru", "de", "uk",
+        "eu", "app", "dev", "me", "tv", "xyz", "site", "info", "co", "ai", "pro"
+    };
+    for (const char* k : kTlds) {
+        if (tld == k) return true;
+    }
+    return false;
+}
+
+inline void ExtractUrlsAndDomains(
+    const std::vector<uint8_t>& buf,
+    std::set<std::string>& outDomains,
+    std::vector<std::string>& outUrls)
+{
+    std::set<std::string> uniqueUrls;
+
+    auto processString = [&](const std::string& s) {
+        if (s.size() < 4) return;
+        size_t pos = 0;
+        while ((pos = s.find("http", pos)) != std::string::npos) {
+            if (s.compare(pos, 8, "https://") == 0 || s.compare(pos, 7, "http://") == 0) {
+                size_t end = pos;
+                while (end < s.size() && IsUrlChar(s[end]) && (end - pos) < 180) ++end;
+                std::string u = s.substr(pos, end - pos);
+                std::string host = ExtractHostFromUrl(u);
+                if (!host.empty() && host != "www.virustotal.com" && host != "schemas.microsoft.com" && host != "www.w3.org") {
+                    outDomains.insert(host);
+                    if (uniqueUrls.size() < 20) uniqueUrls.insert(u);
+                }
+                pos = end;
+            } else {
+                pos += 4;
+            }
+        }
+        // Catch standalone hostnames passed to WinHttpConnect (e.g. L"poe.ninja", "api.github.com")
+        if (LooksLikeStandaloneDomain(s)) {
+            const std::string low = ToLowerAscii(s);
+            if (low != "www.virustotal.com" && low.find("microsoft.") == std::string::npos &&
+                low.find("ocornut.") == std::string::npos && low.find("imgui.") == std::string::npos) {
+                outDomains.insert(low);
+            }
+        }
+    };
+
+    // Scan ASCII strings
+    for (size_t i = 0; i < buf.size(); ) {
+        if (buf[i] >= 0x20 && buf[i] <= 0x7E) {
+            size_t start = i;
+            while (i < buf.size() && buf[i] >= 0x20 && buf[i] <= 0x7E && (i - start) < 220) ++i;
+            if (i - start >= 4) {
+                processString(std::string(reinterpret_cast<const char*>(buf.data() + start), i - start));
+            }
+        } else {
+            ++i;
+        }
+    }
+
+    // Scan UTF-16LE strings (WinHTTP wide hostnames like L"poe.ninja")
+    for (size_t i = 0; i + 1 < buf.size(); ) {
+        if (buf[i] >= 0x20 && buf[i] <= 0x7E && buf[i + 1] == 0) {
+            std::string s;
+            while (i + 1 < buf.size() && buf[i] >= 0x20 && buf[i] <= 0x7E && buf[i + 1] == 0 && s.size() < 220) {
+                s.push_back(static_cast<char>(buf[i]));
+                i += 2;
+            }
+            if (s.size() >= 4) processString(s);
+        } else {
+            ++i;
+        }
+    }
+
+    outUrls.assign(uniqueUrls.begin(), uniqueUrls.end());
 }
 
 } // namespace detail
@@ -392,6 +504,7 @@ inline EvaluationResult EvaluatePlugin(
 
     const bool hasNet = res.capabilities.count("network_http") || res.capabilities.count("network_sockets");
     if (hasNet) {
+        detail::ExtractUrlsAndDomains(buf, res.domains, res.urls);
         if (detail::ContainsExactTokenAsciiOrUtf16(buf, "POST") ||
             detail::ContainsExactTokenAsciiOrUtf16(buf, "PUT")) {
             res.capabilities.insert("http_post_upload");
