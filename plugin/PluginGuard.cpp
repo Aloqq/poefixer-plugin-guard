@@ -1,8 +1,8 @@
 // PluginGuard.cpp — POEFixer (SDK v6) offline security inspector & permission policy UI.
 // Scans all installed plugin DLLs in the POEFixer Plugins\ directory using
 // static PE32+ analysis (imports, domains/URLs, entropy, HTTP POST/PUT, webhooks,
-// dangerous WinAPI calls, SHA-256) and lets the user configure per-plugin
-// Apple-style access rules (saved to config/policy.ini, bound to SHA-256).
+// dangerous WinAPI calls, SHA-256) and presents calm, human-readable explanations
+// plus per-plugin Apple-style access rules (saved to config/policy.ini).
 
 #ifndef PLUGIN_EXPORTS
 #define PLUGIN_EXPORTS
@@ -28,13 +28,27 @@
 
 namespace {
 
+enum class UiSeverity {
+    Safe = 0,       // Offline, no network / shell / dangerous APIs
+    Info = 1,       // Read-only network (HTTP GET)
+    Review = 2,     // Elevated permissions (HTTP POST, ShellExecute) — common in legit plugins, worth reviewing
+    Critical = 3,   // Truly dangerous signals (webhooks, DPAPI/credentials, injection, packed/obfuscated)
+};
+
+struct FindingExplanation {
+    UiSeverity severity;
+    std::string title;
+    std::string normalUse;
+    std::string riskNote;
+};
+
 struct PluginPolicy {
     std::string approvedSha256;
     bool allowHttpGet = true;
     bool allowHttpPost = false;
     bool allowProcessExec = false;
     bool allowHighRiskRun = false;
-    std::map<std::string, bool> allowedDomains; // domain -> allowed
+    std::map<std::string, bool> allowedDomains;
 };
 
 struct ScannedPlugin {
@@ -42,28 +56,101 @@ struct ScannedPlugin {
     std::string relPath;
     uintmax_t sizeBytes = 0;
     poefixer::security::EvaluationResult eval;
+    UiSeverity uiSeverity = UiSeverity::Safe;
+    std::vector<FindingExplanation> findings;
 };
 
-ImVec4 RiskColor(poefixer::security::RiskLevel lvl) {
-    using poefixer::security::RiskLevel;
-    switch (lvl) {
-    case RiskLevel::Safe:     return ImVec4(0.28f, 0.82f, 0.48f, 1.0f);
-    case RiskLevel::Caution:  return ImVec4(0.95f, 0.74f, 0.25f, 1.0f);
-    case RiskLevel::HighRisk: return ImVec4(0.95f, 0.36f, 0.28f, 1.0f);
-    case RiskLevel::Blocked:  return ImVec4(1.00f, 0.18f, 0.24f, 1.0f);
+ImVec4 SeverityColor(UiSeverity sev) {
+    switch (sev) {
+    case UiSeverity::Safe:     return ImVec4(0.32f, 0.82f, 0.52f, 1.0f); // calm green
+    case UiSeverity::Info:     return ImVec4(0.45f, 0.78f, 0.96f, 1.0f); // calm blue
+    case UiSeverity::Review:   return ImVec4(0.95f, 0.74f, 0.28f, 1.0f); // warm amber (not alarming red)
+    case UiSeverity::Critical: return ImVec4(0.96f, 0.32f, 0.30f, 1.0f); // red only for real threats
     }
     return ImVec4(0.8f, 0.8f, 0.8f, 1.0f);
 }
 
-const char* RiskBadge(poefixer::security::RiskLevel lvl) {
-    using poefixer::security::RiskLevel;
-    switch (lvl) {
-    case RiskLevel::Safe:     return "SAFE (Offline)";
-    case RiskLevel::Caution:  return "CAUTION";
-    case RiskLevel::HighRisk: return "HIGH RISK";
-    case RiskLevel::Blocked:  return "BLOCKED";
+const char* SeverityLabel(UiSeverity sev) {
+    switch (sev) {
+    case UiSeverity::Safe:     return "SAFE (Offline)";
+    case UiSeverity::Info:     return "NETWORK (Read-only)";
+    case UiSeverity::Review:   return "REVIEW PERMISSIONS";
+    case UiSeverity::Critical: return "CRITICAL RISK";
     }
     return "UNKNOWN";
+}
+
+void BuildExplanations(ScannedPlugin& sp) {
+    sp.findings.clear();
+    sp.uiSeverity = UiSeverity::Safe;
+    const auto& caps = sp.eval.capabilities;
+
+    auto bump = [&](UiSeverity s) {
+        if (static_cast<int>(s) > static_cast<int>(sp.uiSeverity)) sp.uiSeverity = s;
+    };
+
+    if (caps.count("webhook_exfil")) {
+        bump(UiSeverity::Critical);
+        sp.findings.push_back({
+            UiSeverity::Critical,
+            "Webhook endpoint detected (Discord / Telegram)",
+            "Normal use: almost never needed in a local PoE overlay plugin.",
+            "Risk: commonly used by info-stealers to exfiltrate data."
+        });
+    }
+    if (caps.count("credential_access")) {
+        bump(UiSeverity::Critical);
+        sp.findings.push_back({
+            UiSeverity::Critical,
+            "Windows Credential / DPAPI access (CryptUnprotectData / CredRead)",
+            "Normal use: not needed by game plugins.",
+            "Risk: can decrypt saved browser cookies, tokens, or Windows passwords."
+        });
+    }
+    if (caps.count("memory_injection")) {
+        bump(UiSeverity::Critical);
+        sp.findings.push_back({
+            UiSeverity::Critical,
+            "Cross-process memory / injection API (WriteProcessMemory / CreateRemoteThread)",
+            "Normal use: not needed — POEFixer SDK already provides safe game reads.",
+            "Risk: can inject code into other running applications."
+        });
+    }
+    if (caps.count("high_entropy_packed")) {
+        bump(UiSeverity::Critical);
+        sp.findings.push_back({
+            UiSeverity::Critical,
+            "Packed or obfuscated binary (high code section entropy)",
+            "Normal use: open-source plugins compiled with MSVC are not packed.",
+            "Risk: hides real imports and strings from static inspection."
+        });
+    }
+    if (caps.count("process_exec")) {
+        bump(UiSeverity::Review);
+        sp.findings.push_back({
+            UiSeverity::Review,
+            "OS Shell / Launch API (ShellExecute / CreateProcess)",
+            "Normal use: opening a build link in your browser or opening a config folder.",
+            "Impact: can also launch external programs/scripts — allow only if you trust the plugin."
+        });
+    }
+    if (caps.count("http_post_upload")) {
+        bump(UiSeverity::Review);
+        sp.findings.push_back({
+            UiSeverity::Review,
+            "External HTTP POST / PUT requests",
+            "Normal use: querying GraphQL/web APIs or importing/exporting builds (e.g. pobb.in).",
+            "Impact: can send data to external servers — review the allowed domains list below."
+        });
+    } else if (caps.count("network_http") || caps.count("network_sockets")) {
+        bump(UiSeverity::Info);
+        sp.findings.push_back({
+            UiSeverity::Info,
+            "External HTTP GET requests (read-only)",
+            "Normal use: fetching live item prices (poe.ninja) or game/build data.",
+            "Impact: reads public web data; no POST upload verbs detected."
+        });
+    }
 }
 
 std::vector<std::string> EvaluatePolicyViolations(const ScannedPlugin& sp, const PluginPolicy& pol) {
@@ -72,23 +159,23 @@ std::vector<std::string> EvaluatePolicyViolations(const ScannedPlugin& sp, const
 
     const bool hasNet = caps.count("network_http") || caps.count("network_sockets");
     if (hasNet && !pol.allowHttpGet) {
-        v.push_back("Network (HTTP GET) is DENIED");
+        v.push_back("Network (HTTP GET) is disabled");
     }
     if (caps.count("http_post_upload") && !pol.allowHttpPost) {
-        v.push_back("HTTP POST / Upload is DENIED");
+        v.push_back("HTTP POST / Upload is not allowed yet");
     }
     if (caps.count("process_exec") && !pol.allowProcessExec) {
-        v.push_back("Process / Shell launch (ShellExecute/CreateProcess) is DENIED");
+        v.push_back("Shell / Link launch (ShellExecute) is not allowed yet");
     }
-    if (caps.count("credential_access") || caps.count("memory_injection") || caps.count("webhook_exfil")) {
+    if (sp.uiSeverity == UiSeverity::Critical) {
         if (!pol.allowHighRiskRun || pol.approvedSha256 != sp.eval.sha256) {
-            v.push_back("Critical risk capability requires explicit SHA-256 approval");
+            v.push_back("Critical risk requires explicit SHA-256 approval");
         }
     }
     for (const auto& dom : sp.eval.domains) {
         auto it = pol.allowedDomains.find(dom);
         if (it == pol.allowedDomains.end() || !it->second) {
-            v.push_back("Domain not approved: " + dom);
+            v.push_back("Domain awaiting approval: " + dom);
         }
     }
     return v;
@@ -123,15 +210,14 @@ public:
             ScanInstalledPlugins();
         }
 
-        int countSafe = 0, countCaution = 0, countHigh = 0, countBlocked = 0;
+        int countSafe = 0, countReview = 0, countCritical = 0, countPending = 0;
         for (const auto& item : m_results) {
-            using poefixer::security::RiskLevel;
-            if (item.eval.riskLevel == RiskLevel::Safe) ++countSafe;
-            else if (item.eval.riskLevel == RiskLevel::Caution) ++countCaution;
-            else ++countHigh;
+            if (item.uiSeverity == UiSeverity::Safe || item.uiSeverity == UiSeverity::Info) ++countSafe;
+            else if (item.uiSeverity == UiSeverity::Review) ++countReview;
+            else ++countCritical;
 
             auto& pol = GetOrCreatePolicy(item);
-            if (!EvaluatePolicyViolations(item, pol).empty()) ++countBlocked;
+            if (!EvaluatePolicyViolations(item, pol).empty()) ++countPending;
         }
 
         if (ImGui::Button("Rescan Plugins")) {
@@ -146,21 +232,21 @@ public:
         ImGui::SameLine();
         ImGui::TextDisabled("Scanned %d:", static_cast<int>(m_results.size()));
         ImGui::SameLine();
-        ImGui::TextColored(RiskColor(poefixer::security::RiskLevel::Safe), "%d Safe", countSafe);
+        ImGui::TextColored(SeverityColor(UiSeverity::Safe), "%d Safe/Info", countSafe);
         ImGui::SameLine();
         ImGui::TextDisabled("|");
         ImGui::SameLine();
-        ImGui::TextColored(RiskColor(poefixer::security::RiskLevel::Caution), "%d Caution", countCaution);
+        ImGui::TextColored(SeverityColor(UiSeverity::Review), "%d Review", countReview);
         ImGui::SameLine();
         ImGui::TextDisabled("|");
         ImGui::SameLine();
-        ImGui::TextColored(RiskColor(poefixer::security::RiskLevel::HighRisk), "%d High Risk", countHigh);
+        ImGui::TextColored(SeverityColor(UiSeverity::Critical), "%d Critical", countCritical);
         ImGui::SameLine();
         ImGui::TextDisabled("|");
         ImGui::SameLine();
         ImGui::TextColored(
-            countBlocked > 0 ? ImVec4(1.0f, 0.35f, 0.30f, 1.0f) : ImVec4(0.28f, 0.82f, 0.48f, 1.0f),
-            "%d Would Block", countBlocked);
+            countPending > 0 ? SeverityColor(UiSeverity::Review) : SeverityColor(UiSeverity::Safe),
+            "%d Pending Approval", countPending);
 
         if (!m_notice.empty()) {
             ImGui::SameLine();
@@ -168,8 +254,7 @@ public:
         }
 
         ImGui::TextDisabled(
-            "Apple-style access rules prototype (per-plugin + per-domain + SHA-256). "
-            "Host integration enforces blocking before LoadLibraryW.");
+            "Permissions show what each DLL can technically do — amber means 'worth reviewing', not automatically malware.");
         ImGui::Separator();
 
         bool dirty = false;
@@ -177,19 +262,20 @@ public:
             const auto& item = m_results[i];
             auto& pol = GetOrCreatePolicy(item);
             const auto violations = EvaluatePolicyViolations(item, pol);
-            const bool wouldBlock = !violations.empty();
-            const ImVec4 col = RiskColor(item.eval.riskLevel);
+            const bool pendingApproval = !violations.empty();
+
+            ImVec4 headerCol = SeverityColor(item.uiSeverity);
+            if (!pendingApproval && item.uiSeverity == UiSeverity::Review) {
+                // Once approved by the user, show calm green-teal instead of alarming amber/red
+                headerCol = ImVec4(0.35f, 0.82f, 0.65f, 1.0f);
+            }
 
             ImGui::PushID(static_cast<int>(i));
 
-            std::string header = item.name + "  —  " + RiskBadge(item.eval.riskLevel);
-            if (wouldBlock) {
-                header += "  [POLICY: BLOCKED]";
-            } else {
-                header += "  [POLICY: ALLOWED]";
-            }
+            std::string header = item.name + "  —  " + SeverityLabel(item.uiSeverity);
+            header += pendingApproval ? "  [AWAITING APPROVAL]" : "  [ALLOWED]";
 
-            ImGui::PushStyleColor(ImGuiCol_Text, wouldBlock ? ImVec4(1.0f, 0.32f, 0.28f, 1.0f) : col);
+            ImGui::PushStyleColor(ImGuiCol_Text, headerCol);
             const bool open = ImGui::TreeNodeEx("##node", ImGuiTreeNodeFlags_DefaultOpen, "%s", header.c_str());
             ImGui::PopStyleColor();
 
@@ -208,24 +294,31 @@ public:
                     m_notice = "Copied VT link for " + item.name;
                 }
 
-                // 1. Detected findings
-                if (item.eval.warnings.empty()) {
-                    ImGui::TextColored(RiskColor(poefixer::security::RiskLevel::Safe),
+                // 1. Plain-language explanations of what was found and what it means
+                if (item.findings.empty()) {
+                    ImGui::TextColored(SeverityColor(UiSeverity::Safe),
                         "  Offline plugin: no network imports, no shell/process APIs.");
                 } else {
-                    for (const auto& w : item.eval.warnings) {
-                        ImGui::TextColored(col, "  ! %s", w.c_str());
+                    for (const auto& f : item.findings) {
+                        const ImVec4 fc = (!pendingApproval && f.severity == UiSeverity::Review)
+                            ? ImVec4(0.75f, 0.82f, 0.88f, 1.0f)
+                            : SeverityColor(f.severity);
+                        ImGui::TextColored(fc, "  * %s", f.title.c_str());
+                        ImGui::Indent(16.0f);
+                        ImGui::TextDisabled("%s", f.normalUse.c_str());
+                        ImGui::TextDisabled("%s", f.riskNote.c_str());
+                        ImGui::Unindent(16.0f);
                     }
                 }
 
-                // 2. Detected external sites / domains with per-domain allow checkboxes
+                // 2. Detected external domains allowlist
                 if (!item.eval.domains.empty()) {
                     ImGui::Spacing();
-                    ImGui::Text("  Detected external domains (allowlist):");
+                    ImGui::Text("  External sites found in DLL (allowlist):");
                     for (const auto& dom : item.eval.domains) {
                         bool& allowed = pol.allowedDomains[dom];
                         ImGui::Indent(16.0f);
-                        std::string lbl = "Allow domain: " + dom;
+                        std::string lbl = "Allow site: " + dom;
                         if (ImGui::Checkbox(lbl.c_str(), &allowed)) {
                             pol.approvedSha256 = item.eval.sha256;
                             dirty = true;
@@ -234,57 +327,57 @@ public:
                     }
                 }
 
-                // 3. Per-capability permissions (only show relevant controls for non-offline plugins)
+                // 3. Per-capability permissions
                 const bool hasNet = item.eval.capabilities.count("network_http") || item.eval.capabilities.count("network_sockets");
                 const bool hasPost = item.eval.capabilities.count("http_post_upload") > 0;
                 const bool hasExec = item.eval.capabilities.count("process_exec") > 0;
 
-                if (hasNet || hasPost || hasExec || item.eval.riskLevel != poefixer::security::RiskLevel::Safe) {
+                if (hasNet || hasPost || hasExec || item.uiSeverity == UiSeverity::Critical) {
                     ImGui::Spacing();
                     ImGui::Text("  Access permissions (bound to current SHA-256):");
                     ImGui::Indent(16.0f);
                     if (hasNet) {
-                        if (ImGui::Checkbox("Allow HTTP GET (read-only)", &pol.allowHttpGet)) {
+                        if (ImGui::Checkbox("Allow HTTP GET (read-only web data)", &pol.allowHttpGet)) {
                             pol.approvedSha256 = item.eval.sha256;
                             dirty = true;
                         }
                     }
                     if (hasPost) {
-                        if (ImGui::Checkbox("Allow HTTP POST / Upload (external data)", &pol.allowHttpPost)) {
+                        if (ImGui::Checkbox("Allow HTTP POST / PUT (send API queries / export data)", &pol.allowHttpPost)) {
                             pol.approvedSha256 = item.eval.sha256;
                             dirty = true;
                         }
                     }
                     if (hasExec) {
-                        if (ImGui::Checkbox("Allow Shell / Process Launch (ShellExecute / CreateProcess)", &pol.allowProcessExec)) {
+                        if (ImGui::Checkbox("Allow Shell / Link Launch (open browser links or files)", &pol.allowProcessExec)) {
                             pol.approvedSha256 = item.eval.sha256;
                             dirty = true;
                         }
                     }
-                    if (item.eval.riskLevel == poefixer::security::RiskLevel::HighRisk ||
-                        item.eval.riskLevel == poefixer::security::RiskLevel::Blocked) {
-                        bool shaApproved = pol.allowHighRiskRun && (pol.approvedSha256 == item.eval.sha256);
-                        if (ImGui::Checkbox("Run at my own risk (for this exact SHA-256)", &shaApproved)) {
-                            pol.allowHighRiskRun = shaApproved;
-                            pol.approvedSha256 = shaApproved ? item.eval.sha256 : "";
-                            if (shaApproved) {
-                                pol.allowHttpGet = true;
-                                pol.allowHttpPost = true;
-                                pol.allowProcessExec = true;
-                                for (const auto& d : item.eval.domains) pol.allowedDomains[d] = true;
-                            }
+                    if (item.uiSeverity == UiSeverity::Review || item.uiSeverity == UiSeverity::Critical) {
+                        bool allApproved = !pendingApproval && (pol.approvedSha256 == item.eval.sha256);
+                        if (ImGui::Checkbox("Approve all permissions for this exact version (SHA-256)", &allApproved)) {
+                            pol.allowHighRiskRun = allApproved;
+                            pol.approvedSha256 = allApproved ? item.eval.sha256 : "";
+                            pol.allowHttpGet = allApproved;
+                            pol.allowHttpPost = allApproved;
+                            pol.allowProcessExec = allApproved;
+                            for (const auto& d : item.eval.domains) pol.allowedDomains[d] = allApproved;
                             dirty = true;
                         }
                     }
                     ImGui::Unindent(16.0f);
                 }
 
-                // 4. Policy verdict summary
-                if (wouldBlock) {
+                // 4. Policy summary when items are still awaiting approval
+                if (pendingApproval) {
                     ImGui::Spacing();
-                    ImGui::TextColored(ImVec4(1.0f, 0.32f, 0.28f, 1.0f), "  Policy verdict: WOULD BLOCK on load:");
+                    const ImVec4 vcol = (item.uiSeverity == UiSeverity::Critical)
+                        ? SeverityColor(UiSeverity::Critical)
+                        : SeverityColor(UiSeverity::Review);
+                    ImGui::TextColored(vcol, "  Waiting for your approval before auto-load:");
                     for (const auto& v : violations) {
-                        ImGui::TextColored(ImVec4(1.0f, 0.48f, 0.42f, 1.0f), "    - %s", v.c_str());
+                        ImGui::TextColored(vcol, "    - %s", v.c_str());
                     }
                 }
 
@@ -306,22 +399,19 @@ private:
         if (it == m_policies.end()) {
             PluginPolicy pol;
             pol.approvedSha256 = sp.eval.sha256;
-            // Safe defaults: GET allowed, POST & ShellExecute denied by default
             pol.allowHttpGet = true;
             pol.allowHttpPost = false;
             pol.allowProcessExec = false;
             pol.allowHighRiskRun = false;
             for (const auto& d : sp.eval.domains) {
-                // Default-allow well-known PoE price APIs; require opt-in for others
                 pol.allowedDomains[d] = (d == "poe.ninja" || d == "poe2scout.com");
             }
             it = m_policies.emplace(sp.name, std::move(pol)).first;
         } else {
-            // If DLL hash changed, reset high-risk & newly discovered domains
             auto& pol = it->second;
             for (const auto& d : sp.eval.domains) {
                 if (pol.allowedDomains.find(d) == pol.allowedDomains.end()) {
-                    pol.allowedDomains[d] = false; // NEW domain -> require explicit user approval!
+                    pol.allowedDomains[d] = false;
                 }
             }
         }
@@ -408,13 +498,14 @@ private:
                 sp.relPath = dirEntry.path().filename().string() + "/" + fileEntry.path().filename().string();
                 sp.sizeBytes = fileEntry.file_size(ec);
                 sp.eval = poefixer::security::EvaluatePlugin(sp.name, fileEntry.path(), emptyManifest, emptyConsent);
+                BuildExplanations(sp);
                 m_results.push_back(std::move(sp));
             }
         }
 
         std::sort(m_results.begin(), m_results.end(), [](const ScannedPlugin& a, const ScannedPlugin& b) {
-            if (a.eval.riskLevel != b.eval.riskLevel) {
-                return static_cast<int>(a.eval.riskLevel) > static_cast<int>(b.eval.riskLevel);
+            if (a.uiSeverity != b.uiSeverity) {
+                return static_cast<int>(a.uiSeverity) > static_cast<int>(b.uiSeverity);
             }
             return a.name < b.name;
         });
@@ -437,6 +528,6 @@ extern "C" PLUGIN_API void DestroyPlugin(PluginSDK::Plugin* p) {
 POEFIXER_PLUGIN_INFO(
     "PluginGuard",
     "Plugin Guard",
-    "1.1.0",
+    "1.2.0",
     "Aloq",
     "Offline PE32+ security inspector and per-plugin permission policy UI.")
