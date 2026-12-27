@@ -16,14 +16,18 @@
 #include "plugin_sdk/PluginUi.h"
 #include "../cpp/PluginSecurityGuard.h"
 #include "../cpp/PluginPermissions.h"
+#include "../cpp/VirusTotalClient.h"
 
 #include <algorithm>
+#include <atomic>
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <mutex>
 #include <set>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -58,6 +62,7 @@ struct PluginPolicy {
 struct ScannedPlugin {
     std::string name;
     std::string relPath;
+    std::filesystem::path fullPath;
     uintmax_t sizeBytes = 0;
     poefixer::security::EvaluationResult eval;
     UiSeverity uiSeverity = UiSeverity::Safe;
@@ -202,6 +207,10 @@ std::vector<std::string> EvaluatePolicyViolations(const ScannedPlugin& sp, const
 
 class PluginGuardPlugin : public PluginSDK::Plugin {
 public:
+    ~PluginGuardPlugin() override {
+        StopVtWorker();
+    }
+
     const char* GetName() const override { return "PluginGuard"; }
     bool        WantsOverlay() const override { return false; }
 
@@ -210,12 +219,18 @@ public:
             ImGui::SetCurrentContext(static_cast<ImGuiContext*>(ctx()->ImGuiContext));
         }
         LoadPolicies();
+        LoadVtCache();
         m_scanned = false;
         ctx()->Log.Info("PluginGuard enabled");
     }
 
+    void OnDisable() override {
+        StopVtWorker();
+    }
+
     void SaveSettings() override {
         SavePolicies();
+        SaveVtCache();
     }
 
     void DrawSettings() override {
@@ -244,8 +259,17 @@ public:
         ImGui::SameLine();
         if (ImGui::Button("Save Rules")) {
             SavePolicies();
+            SaveVtCache();
             m_notice = "Rules saved to config/policy.ini";
         }
+        ImGui::SameLine();
+        const bool vtBusy = m_vtRunning.load();
+        if (vtBusy) ImGui::BeginDisabled();
+        if (ImGui::Button(vtBusy ? "Checking VirusTotal..." : "Check VirusTotal")) {
+            StartVtBatchCheck();
+        }
+        if (vtBusy) ImGui::EndDisabled();
+
         ImGui::SameLine();
         ImGui::TextDisabled("Scanned %d:", static_cast<int>(m_results.size()));
         ImGui::SameLine();
@@ -270,8 +294,22 @@ public:
             ImGui::TextColored(ImVec4(0.45f, 0.85f, 1.0f, 1.0f), " [%s]", m_notice.c_str());
         }
 
+        // Optional local VirusTotal API key (never hardcoded; skips already-analyzed SHA-256)
+        ImGui::SetNextItemWidth(340.0f);
+        if (ImGui::InputText("VirusTotal API Key (optional, saved locally)", m_vtApiKeyBuf, sizeof(m_vtApiKeyBuf), ImGuiInputTextFlags_Password)) {
+            m_vtApiKey = m_vtApiKeyBuf;
+            SavePolicies();
+        }
+        {
+            std::lock_guard<std::mutex> lk(m_vtMutex);
+            if (!m_vtStatusBanner.empty()) {
+                ImGui::SameLine();
+                ImGui::TextColored(ImVec4(0.45f, 0.85f, 1.0f, 1.0f), "%s", m_vtStatusBanner.c_str());
+            }
+        }
+
         ImGui::TextDisabled(
-            "Permissions show what each DLL can technically do — amber means 'worth reviewing', not automatically malware.");
+            "VT checkmark verifies the file against antivirus engines; action permissions (sites / POST / SendInput) are always controlled separately.");
         ImGui::Separator();
 
         bool dirty = false;
@@ -281,9 +319,17 @@ public:
             const auto violations = EvaluatePolicyViolations(item, pol);
             const bool pendingApproval = !violations.empty();
 
-            ImVec4 headerCol = SeverityColor(item.uiSeverity);
-            if (!pendingApproval && item.uiSeverity == UiSeverity::Review) {
-                // Once approved by the user, show calm green-teal instead of alarming amber/red
+            poefixer::security::VtScanResult vtRes;
+            {
+                std::lock_guard<std::mutex> lk(m_vtMutex);
+                auto vtit = m_vtCache.find(item.eval.sha256);
+                if (vtit != m_vtCache.end()) vtRes = vtit->second;
+            }
+            const bool vtClean = vtRes.completed && vtRes.malicious == 0 && vtRes.totalEngines > 0;
+            const bool vtFlagged = vtRes.completed && vtRes.malicious > 0;
+
+            ImVec4 headerCol = vtFlagged ? SeverityColor(UiSeverity::Critical) : SeverityColor(item.uiSeverity);
+            if (!vtFlagged && !pendingApproval && item.uiSeverity == UiSeverity::Review) {
                 headerCol = ImVec4(0.35f, 0.82f, 0.65f, 1.0f);
             }
 
@@ -295,6 +341,24 @@ public:
             ImGui::PushStyleColor(ImGuiCol_Text, headerCol);
             const bool open = ImGui::TreeNodeEx("##node", ImGuiTreeNodeFlags_DefaultOpen, "%s", header.c_str());
             ImGui::PopStyleColor();
+
+            // Twitter-style blue verified badge next to header when VirusTotal confirmed 0 detections
+            if (vtClean) {
+                ImGui::SameLine();
+                ImGui::TextColored(ImVec4(0.18f, 0.68f, 1.00f, 1.0f), " [v VT Verified %d/%d]",
+                    vtRes.malicious, vtRes.totalEngines);
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip("VirusTotal verified clean (%d/%d engines) for this exact SHA-256.\nAction permissions below are still enforced separately.",
+                        vtRes.malicious, vtRes.totalEngines);
+                }
+            } else if (vtFlagged) {
+                ImGui::SameLine();
+                ImGui::TextColored(SeverityColor(UiSeverity::Critical), " [! VT FLAGGED %d/%d]",
+                    vtRes.malicious, vtRes.totalEngines);
+            } else if (!vtRes.statusText.empty()) {
+                ImGui::SameLine();
+                ImGui::TextDisabled(" [VT: %s]", vtRes.statusText.c_str());
+            }
 
             if (open) {
                 const double kb = static_cast<double>(item.sizeBytes) / 1024.0;
@@ -310,6 +374,12 @@ public:
                     ImGui::SetClipboardText(item.eval.vtReportUrl.c_str());
                     m_notice = "Copied VT link for " + item.name;
                 }
+                ImGui::SameLine();
+                if (vtBusy) ImGui::BeginDisabled();
+                if (ImGui::SmallButton(vtClean ? "Re-check VT" : "Scan on VT")) {
+                    StartVtSingleCheck(item, vtClean);
+                }
+                if (vtBusy) ImGui::EndDisabled();
 
                 // 1. Plain-language explanations of what was found and what it means
                 if (item.findings.empty()) {
@@ -479,11 +549,18 @@ private:
                 current = line.substr(1, line.size() - 2);
                 continue;
             }
-            if (current.empty()) continue;
             const auto eq = line.find('=');
             if (eq == std::string::npos) continue;
             const std::string k = line.substr(0, eq);
             const std::string v = line.substr(eq + 1);
+            if (current == "__global__") {
+                if (k == "vt_api_key") {
+                    m_vtApiKey = v;
+                    std::snprintf(m_vtApiKeyBuf, sizeof(m_vtApiKeyBuf), "%s", m_vtApiKey.c_str());
+                }
+                continue;
+            }
+            if (current.empty()) continue;
             auto& pol = m_policies[current];
             if (k == "sha256") pol.approvedSha256 = v;
             else if (k == "allow_process_exec") pol.allowProcessExec = (v == "1");
@@ -503,6 +580,10 @@ private:
         std::filesystem::create_directories(p.parent_path(), ec);
         std::ofstream out(p, std::ios::trunc);
         if (!out.is_open()) return;
+        if (!m_vtApiKey.empty()) {
+            out << "[__global__]\n";
+            out << "vt_api_key=" << m_vtApiKey << "\n\n";
+        }
         for (const auto& [name, pol] : m_policies) {
             out << "[" << name << "]\n";
             out << "sha256=" << pol.approvedSha256 << "\n";
@@ -541,6 +622,7 @@ private:
                 ScannedPlugin sp;
                 sp.name = fileEntry.path().stem().string();
                 sp.relPath = dirEntry.path().filename().string() + "/" + fileEntry.path().filename().string();
+                sp.fullPath = fileEntry.path();
                 sp.sizeBytes = fileEntry.file_size(ec);
                 sp.eval = poefixer::security::EvaluatePlugin(sp.name, fileEntry.path(), emptyManifest, emptyConsent);
                 BuildExplanations(sp);
@@ -556,10 +638,128 @@ private:
         });
     }
 
+    std::filesystem::path VtCacheFilePath() const {
+        return DirectoryPath() / "config" / "vt_cache.ini";
+    }
+
+    void LoadVtCache() {
+        std::lock_guard<std::mutex> lk(m_vtMutex);
+        m_vtCache.clear();
+        std::ifstream in(VtCacheFilePath());
+        if (!in.is_open()) return;
+        std::string line;
+        while (std::getline(in, line)) {
+            while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+            // Format: sha256|malicious|suspicious|total
+            std::istringstream iss(line);
+            std::string sha, malS, suspS, totS;
+            if (std::getline(iss, sha, '|') && std::getline(iss, malS, '|') &&
+                std::getline(iss, suspS, '|') && std::getline(iss, totS, '|') && sha.size() == 64) {
+                poefixer::security::VtScanResult r;
+                r.checked = true;
+                r.completed = true;
+                r.malicious = std::atoi(malS.c_str());
+                r.suspicious = std::atoi(suspS.c_str());
+                r.totalEngines = std::atoi(totS.c_str());
+                r.statusText = std::to_string(r.malicious) + "/" + std::to_string(r.totalEngines);
+                m_vtCache[sha] = r;
+            }
+        }
+    }
+
+    void SaveVtCache() const {
+        const auto p = VtCacheFilePath();
+        std::error_code ec;
+        std::filesystem::create_directories(p.parent_path(), ec);
+        std::ofstream out(p, std::ios::trunc);
+        if (!out.is_open()) return;
+        std::lock_guard<std::mutex> lk(m_vtMutex);
+        for (const auto& [sha, r] : m_vtCache) {
+            if (r.completed && r.totalEngines > 0) {
+                out << sha << '|' << r.malicious << '|' << r.suspicious << '|' << r.totalEngines << '\n';
+            }
+        }
+    }
+
+    void StopVtWorker() {
+        m_vtStop.store(true);
+        if (m_vtThread.joinable()) m_vtThread.join();
+        m_vtRunning.store(false);
+        m_vtStop.store(false);
+    }
+
+    struct VtJob {
+        std::string name;
+        std::filesystem::path fullPath;
+        std::string sha256;
+        bool forceRecheck = false;
+    };
+
+    void LaunchVtJobs(std::vector<VtJob> jobs) {
+        if (m_vtApiKey.empty()) {
+            std::lock_guard<std::mutex> lk(m_vtMutex);
+            m_vtStatusBanner = "Enter VirusTotal API key first";
+            return;
+        }
+        StopVtWorker();
+        m_vtRunning.store(true);
+        const std::string apiKey = m_vtApiKey;
+        m_vtThread = std::thread([this, jobs = std::move(jobs), apiKey]() {
+            int done = 0;
+            const int total = static_cast<int>(jobs.size());
+            for (const auto& job : jobs) {
+                if (m_vtStop.load()) break;
+                {
+                    std::lock_guard<std::mutex> lk(m_vtMutex);
+                    auto it = m_vtCache.find(job.sha256);
+                    if (!job.forceRecheck && it != m_vtCache.end() && it->second.completed) {
+                        ++done;
+                        continue; // Already analyzed -> skip!
+                    }
+                    m_vtStatusBanner = "VT (" + std::to_string(done + 1) + "/" + std::to_string(total) + "): " + job.name + "...";
+                }
+
+                auto res = poefixer::security::CheckOrUploadVirusTotal(job.fullPath, job.sha256, apiKey, m_vtStop);
+                {
+                    std::lock_guard<std::mutex> lk(m_vtMutex);
+                    m_vtCache[job.sha256] = res;
+                }
+                SaveVtCache();
+                ++done;
+            }
+            {
+                std::lock_guard<std::mutex> lk(m_vtMutex);
+                m_vtStatusBanner = m_vtStop.load() ? "VT check cancelled" : "VT check complete";
+            }
+            m_vtRunning.store(false);
+        });
+    }
+
+    void StartVtBatchCheck() {
+        std::vector<VtJob> jobs;
+        for (const auto& sp : m_results) {
+            jobs.push_back({ sp.name, sp.fullPath, sp.eval.sha256, false });
+        }
+        LaunchVtJobs(std::move(jobs));
+    }
+
+    void StartVtSingleCheck(const ScannedPlugin& sp, bool forceRecheck) {
+        LaunchVtJobs({ { sp.name, sp.fullPath, sp.eval.sha256, forceRecheck } });
+    }
+
     bool m_scanned = false;
     std::string m_notice;
+    std::string m_vtApiKey;
+    char m_vtApiKeyBuf[128] = {};
     std::vector<ScannedPlugin> m_results;
     std::map<std::string, PluginPolicy> m_policies;
+
+    mutable std::mutex m_vtMutex;
+    std::map<std::string, poefixer::security::VtScanResult> m_vtCache;
+    std::string m_vtStatusBanner;
+    std::atomic<bool> m_vtRunning{ false };
+    std::atomic<bool> m_vtStop{ false };
+    std::thread m_vtThread;
 };
 
 extern "C" PLUGIN_API PluginSDK::Plugin* CreatePlugin() {
@@ -573,6 +773,6 @@ extern "C" PLUGIN_API void DestroyPlugin(PluginSDK::Plugin* p) {
 POEFIXER_PLUGIN_INFO(
     "PluginGuard",
     "Plugin Guard",
-    "1.4.0",
+    "1.5.0",
     "Aloq",
-    "Offline PE32+ security inspector and per-site GET/POST + input permission UI.")
+    "PE32+ security inspector, VirusTotal verified badges, and per-site permissions.")
